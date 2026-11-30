@@ -1,6 +1,7 @@
 //! Application state and the top-level layout.
 
 use crate::audio::AudioPlayer;
+use crate::bin_select::BinSelection;
 use crate::export_ui::ExportUi;
 use crate::theme;
 use crate::worker::{FrameRequest, PreviewWorker, ThumbWorker};
@@ -26,9 +27,10 @@ pub struct BinItem {
     pub length: Option<f64>,
 }
 
-/// Drag-and-drop payload when dragging from the media bin.
+/// Drag-and-drop payload when dragging from the media bin: one or more files,
+/// in the order they appear in the Media pane.
 #[derive(Clone)]
-pub struct BinPayload(pub PathBuf);
+pub struct BinPayload(pub Vec<PathBuf>);
 
 /// Where a dropped file should land on the timeline.
 #[derive(Clone, Copy)]
@@ -49,6 +51,7 @@ pub struct SlideshowApp {
     pub playing: bool,
     last_tick: Option<Instant>,
     pub bin: Vec<BinItem>,
+    pub bin_sel: BinSelection,
     pub thumbs: HashMap<PathBuf, TextureHandle>,
     thumb_worker: ThumbWorker,
     preview: PreviewWorker,
@@ -86,6 +89,7 @@ impl SlideshowApp {
             playing: false,
             last_tick: None,
             bin: vec![],
+            bin_sel: BinSelection::default(),
             thumbs: HashMap::new(),
             thumb_worker: ThumbWorker::new(cc.egui_ctx.clone()),
             preview: PreviewWorker::new(cc.egui_ctx.clone()),
@@ -128,6 +132,7 @@ impl SlideshowApp {
             }))
             .collect();
         self.bin.clear();
+        self.bin_sel.clear();
         for it in items {
             self.add_to_bin(it);
         }
@@ -302,6 +307,7 @@ impl SlideshowApp {
         self.selection = Selection::None;
         self.playhead = 0.0;
         self.bin.clear();
+        self.bin_sel.clear();
     }
 
     pub fn open_project(&mut self) {
@@ -519,54 +525,73 @@ impl SlideshowApp {
             });
             return;
         }
-        ui.label(RichText::new("Drag onto the timeline, or double-click to add").size(11.0).color(theme::TEXT_DIM));
-        let mut add: Option<PathBuf> = None;
+        ui.label(
+            RichText::new("Drag onto the timeline, or double-click to add. Ctrl+click or Shift+click to pick several.")
+                .size(11.0)
+                .color(theme::TEXT_DIM),
+        );
+        self.bin_sel.retain_below(self.bin.len());
+        let mods = ui.input(|i| i.modifiers);
+        let mut add: Option<Vec<PathBuf>> = None;
+        let mut drag_count = 0;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            for item in &self.bin {
+            for i in 0..self.bin.len() {
+                let item = &self.bin[i];
                 let id = egui::Id::unique(("bin", &item.path));
-                let r = ui
-                    .dnd_drag_source(id, BinPayload(item.path.clone()), |ui| {
-                        ui.horizontal(|ui| {
-                            let (rect, _) = ui.allocate_exact_size(egui::vec2(56.0, 36.0), egui::Sense::hover());
-                            ui.painter().rect_filled(rect, 4, theme::BG_RAISED);
-                            if let Some(t) = self.thumbs.get(&item.path) {
-                                paint_cover(ui.painter(), t, rect);
-                            } else {
-                                let icon = match item.kind {
-                                    MediaKind::Image => "🖼",
-                                    MediaKind::Video => "🎞",
-                                    MediaKind::Audio => "♫",
-                                };
-                                ui.painter().text(
-                                    rect.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    icon,
-                                    egui::FontId::proportional(16.0),
-                                    theme::TEXT_DIM,
-                                );
-                            }
-                            ui.vertical(|ui| {
-                                let name = item.path.file_name().map(|s| s.to_string_lossy()).unwrap_or_default();
-                                ui.add(egui::Label::new(RichText::new(name).size(12.0)).truncate());
-                                let sub = match (item.kind, item.length) {
-                                    (MediaKind::Image, _) => "Picture".to_string(),
-                                    (MediaKind::Video, Some(l)) => format!("Video · {}", fmt_time(l)),
-                                    (MediaKind::Video, None) => "Video".into(),
-                                    (MediaKind::Audio, Some(l)) => format!("Music · {}", fmt_time(l)),
-                                    (MediaKind::Audio, None) => "Music".into(),
-                                };
-                                ui.label(RichText::new(sub).size(11.0).color(theme::TEXT_DIM));
-                            });
-                        })
-                    })
-                    .response;
+                let selected = self.bin_sel.contains(i);
+                if ui.ctx().is_being_dragged(id) {
+                    // Drag the whole selection if this item is part of it.
+                    let paths: Vec<PathBuf> = if selected {
+                        self.bin_sel.selected.iter().map(|&j| self.bin[j].path.clone()).collect()
+                    } else {
+                        vec![item.path.clone()]
+                    };
+                    drag_count = paths.len();
+                    egui::DragAndDrop::set_payload(ui.ctx(), BinPayload(paths));
+                    // Paint the row under the pointer while dragging.
+                    let layer = egui::LayerId::new(egui::Order::Tooltip, id);
+                    let r = ui.scope_builder(egui::UiBuilder::new().layer_id(layer), |ui| bin_row(ui, item, &self.thumbs, true)).response;
+                    if let Some(p) = ui.ctx().pointer_interact_pos() {
+                        ui.ctx().transform_layer_shapes(layer, egui::emath::TSTransform::from_translation(p - r.rect.center()));
+                    }
+                    continue;
+                }
+                let bg = ui.painter().add(egui::Shape::Noop);
+                let row = ui.scope(|ui| bin_row(ui, item, &self.thumbs, selected)).response;
+                let rect = row.rect.expand2(egui::vec2(2.0, 1.0));
+                let r = ui.interact(rect, id, egui::Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::Grab);
+                if selected {
+                    ui.painter().set(bg, egui::Shape::rect_filled(rect, 4, theme::ACCENT.linear_multiply(0.35)));
+                } else if r.hovered() {
+                    ui.painter().set(bg, egui::Shape::rect_filled(rect, 4, theme::BG_RAISED.linear_multiply(0.6)));
+                }
+                if r.drag_started() && !selected {
+                    self.bin_sel.select_only(i);
+                }
+                if r.clicked() {
+                    self.bin_sel.click(i, mods.command, mods.shift);
+                }
                 if r.double_clicked() {
-                    add = Some(item.path.clone());
+                    let paths = if selected && self.bin_sel.selected.len() > 1 {
+                        self.bin_sel.selected.iter().map(|&j| self.bin[j].path.clone()).collect()
+                    } else {
+                        vec![item.path.clone()]
+                    };
+                    add = Some(paths);
                 }
             }
         });
-        if let Some(p) = add {
-            self.import(vec![p], true, DropTarget::End);
+        // Show how many files are being dragged.
+        if drag_count > 1 {
+            if let Some(p) = ui.ctx().pointer_interact_pos() {
+                let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("bin-drag-count")));
+                let c = p + egui::vec2(18.0, -18.0);
+                painter.circle_filled(c, 11.0, theme::ACCENT);
+                painter.text(c, egui::Align2::CENTER_CENTER, drag_count.to_string(), egui::FontId::proportional(12.0), Color32::WHITE);
+            }
+        }
+        if let Some(paths) = add {
+            self.import(paths, true, DropTarget::End);
         }
     }
 
@@ -807,4 +832,37 @@ impl eframe::App for SlideshowApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         theme::BG_APP.to_normalized_gamma_f32()
     }
+}
+
+/// One row in the Media pane: thumbnail, file name and type.
+fn bin_row(ui: &mut egui::Ui, item: &BinItem, thumbs: &HashMap<PathBuf, TextureHandle>, selected: bool) {
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(56.0, 36.0), egui::Sense::hover());
+        ui.painter().rect_filled(rect, 4, theme::BG_RAISED);
+        if let Some(t) = thumbs.get(&item.path) {
+            paint_cover(ui.painter(), t, rect);
+        } else {
+            let icon = match item.kind {
+                MediaKind::Image => "🖼",
+                MediaKind::Video => "🎞",
+                MediaKind::Audio => "♫",
+            };
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, icon, egui::FontId::proportional(16.0), theme::TEXT_DIM);
+        }
+        if selected {
+            ui.painter().rect_stroke(rect, 4, egui::Stroke::new(1.5, theme::ACCENT), egui::StrokeKind::Inside);
+        }
+        ui.vertical(|ui| {
+            let name = item.path.file_name().map(|s| s.to_string_lossy()).unwrap_or_default();
+            ui.add(egui::Label::new(RichText::new(name).size(12.0)).truncate().selectable(false));
+            let sub = match (item.kind, item.length) {
+                (MediaKind::Image, _) => "Picture".to_string(),
+                (MediaKind::Video, Some(l)) => format!("Video · {}", fmt_time(l)),
+                (MediaKind::Video, None) => "Video".into(),
+                (MediaKind::Audio, Some(l)) => format!("Music · {}", fmt_time(l)),
+                (MediaKind::Audio, None) => "Music".into(),
+            };
+            ui.add(egui::Label::new(RichText::new(sub).size(11.0).color(theme::TEXT_DIM)).selectable(false));
+        });
+    });
 }
