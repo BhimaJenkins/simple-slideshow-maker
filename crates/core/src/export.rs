@@ -361,4 +361,12 @@ mod tests {
         let s = ExportSettings { height: 721, ..ExportSettings::for_format(ExportFormat::Mp4) };
         assert_eq!(s.size(&p), (1280, 720));
     }
+
+    #[test]
+    fn mp4_1440p_is_2560_by_1440_for_widescreen() {
+        let s = ExportSettings { height: 1440, ..ExportSettings::for_format(ExportFormat::Mp4) };
+        assert_eq!(s.size(&Project::default()), (2560, 1440));
+        let p = Project { width: 2560, height: 1440, ..Project::default() };
+        assert_eq!(s.size(&p), (2560, 1440));
+    }
 }
