@@ -377,6 +377,7 @@ impl SlideshowApp {
         if let Some(prev) = self.undo.pop() {
             self.redo.push(std::mem::replace(&mut self.project, prev));
             self.committed = self.project.clone();
+            self.sync_bin_with_project();
         }
     }
 
@@ -384,6 +385,7 @@ impl SlideshowApp {
         if let Some(next) = self.redo.pop() {
             self.undo.push(std::mem::replace(&mut self.project, next));
             self.committed = self.project.clone();
+            self.sync_bin_with_project();
         }
     }
 
@@ -533,6 +535,7 @@ impl SlideshowApp {
         self.bin_sel.retain_below(self.bin.len());
         let mods = ui.input(|i| i.modifiers);
         let mut add: Option<Vec<PathBuf>> = None;
+        let mut remove = false;
         let mut drag_count = 0;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             for i in 0..self.bin.len() {
@@ -565,19 +568,46 @@ impl SlideshowApp {
                 } else if r.hovered() {
                     ui.painter().set(bg, egui::Shape::rect_filled(rect, 4, theme::BG_RAISED.linear_multiply(0.6)));
                 }
-                if r.drag_started() && !selected {
+                let r = r.on_hover_ui(|ui| {
+                    let name = item.path.file_name().map(|s| s.to_string_lossy()).unwrap_or_default();
+                    ui.label(RichText::new(name).strong());
+                    if let Some(dir) = item.path.parent() {
+                        ui.label(RichText::new(dir.display().to_string()).size(11.0).color(theme::TEXT_DIM));
+                    }
+                });
+                if (r.drag_started() || r.secondary_clicked()) && !selected {
                     self.bin_sel.select_only(i);
                 }
+                // Right-click menu, acting on the whole selection.
+                r.context_menu(|ui| {
+                    let paths = self.selected_bin_paths(i);
+                    let n = paths.len();
+                    let what = if n == 1 { "1 item".to_string() } else { format!("{n} items") };
+                    ui.label(RichText::new(what).size(11.0).color(theme::TEXT_DIM));
+                    if ui.button("Add to Timeline").clicked() {
+                        add = Some(paths.clone());
+                        ui.close();
+                    }
+                    let used = self.timeline_uses(&paths);
+                    let btn = ui.button("Remove from Media");
+                    let btn = if used > 0 {
+                        let s = if used == 1 { "" } else { "s" };
+                        btn.on_hover_text(format!(
+                            "Also takes {used} clip{s} off the timeline. Your files on disk are not touched. Ctrl+Z undoes this."
+                        ))
+                    } else {
+                        btn.on_hover_text("Your files on disk are not touched.")
+                    };
+                    if btn.clicked() {
+                        remove = true;
+                        ui.close();
+                    }
+                });
                 if r.clicked() {
                     self.bin_sel.click(i, mods.command, mods.shift);
                 }
                 if r.double_clicked() {
-                    let paths = if selected && self.bin_sel.selected.len() > 1 {
-                        self.bin_sel.selected.iter().map(|&j| self.bin[j].path.clone()).collect()
-                    } else {
-                        vec![item.path.clone()]
-                    };
-                    add = Some(paths);
+                    add = Some(self.selected_bin_paths(i));
                 }
             }
         });
@@ -592,6 +622,65 @@ impl SlideshowApp {
         }
         if let Some(paths) = add {
             self.import(paths, true, DropTarget::End);
+        }
+        if remove {
+            let paths: Vec<PathBuf> = self.bin_sel.selected.iter().map(|&j| self.bin[j].path.clone()).collect();
+            self.remove_from_media(&paths);
+        }
+    }
+
+    /// The files an action on bin item `i` applies to: the whole selection if
+    /// `i` is part of it, otherwise just `i`. In Media pane order.
+    fn selected_bin_paths(&self, i: usize) -> Vec<PathBuf> {
+        if self.bin_sel.contains(i) {
+            self.bin_sel.selected.iter().map(|&j| self.bin[j].path.clone()).collect()
+        } else {
+            vec![self.bin[i].path.clone()]
+        }
+    }
+
+    /// How many timeline clips (media and music) use any of these files.
+    fn timeline_uses(&self, paths: &[PathBuf]) -> usize {
+        self.project.clips.iter().filter(|c| paths.contains(&c.path)).count()
+            + self.project.music.iter().filter(|m| paths.contains(&m.path)).count()
+    }
+
+    /// Take files out of the project: off the Media pane and off the timeline.
+    /// Never touches the files on disk.
+    pub fn remove_from_media(&mut self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        let used = self.timeline_uses(paths);
+        self.bin.retain(|b| !paths.contains(&b.path));
+        self.bin_sel.clear();
+        if used > 0 {
+            self.project.clips.retain(|c| !paths.contains(&c.path));
+            self.project.music.retain(|m| !paths.contains(&m.path));
+            self.selection = Selection::None;
+            timing::auto_fit(&mut self.project);
+        }
+        let n = paths.len();
+        let mut msg = if n == 1 { "Removed 1 item from Media".to_string() } else { format!("Removed {n} items from Media") };
+        if used > 0 {
+            msg.push_str(&format!(" and {used} from the timeline (Ctrl+Z to undo)"));
+        }
+        self.toast(msg);
+    }
+
+    /// Make sure every file used on the timeline is listed in the Media pane
+    /// (after undo/redo brings clips back).
+    fn sync_bin_with_project(&mut self) {
+        let missing: Vec<BinItem> = self
+            .project
+            .clips
+            .iter()
+            .map(|c| BinItem { path: c.path.clone(), kind: c.kind, length: c.source_length })
+            .chain(self.project.music.iter().map(|m| BinItem { path: m.path.clone(), kind: MediaKind::Audio, length: m.source_length }))
+            .filter(|it| !self.bin.iter().any(|b| b.path == it.path))
+            .collect();
+        for it in missing {
+            self.add_to_bin(it);
         }
     }
 
