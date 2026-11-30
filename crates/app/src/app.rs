@@ -12,13 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Selection {
-    None,
-    Clip(u64),
-    Text(u64),
-    Music(u64),
-}
+pub use crate::selection::{Selection, Track};
 
 #[derive(Clone)]
 pub struct BinItem {
@@ -47,6 +41,8 @@ pub struct SlideshowApp {
     pub project: Project,
     pub project_path: Option<PathBuf>,
     pub selection: Selection,
+    /// The last clicked timeline item: Shift+click ranges start here.
+    pub sel_anchor: Option<u64>,
     pub playhead: f64,
     pub playing: bool,
     last_tick: Option<Instant>,
@@ -85,6 +81,7 @@ impl SlideshowApp {
             project,
             project_path: None,
             selection: Selection::None,
+            sel_anchor: None,
             playhead: 0.0,
             playing: false,
             last_tick: None,
@@ -189,7 +186,8 @@ impl SlideshowApp {
                         c.motion.kind = slideshow_core::MotionKind::None;
                     }
                     c.transition_in = self.project.default_transition;
-                    self.selection = Selection::Clip(c.id);
+                    self.selection = Selection::clip(c.id);
+                    self.sel_anchor = Some(c.id);
                     self.project.clips.insert(insert_at, c);
                     insert_at += 1;
                 }
@@ -199,7 +197,8 @@ impl SlideshowApp {
                         _ => self.project.music.iter().map(|m| m.end()).fold(0.0, f64::max),
                     };
                     let m = AudioClip::new(path, start, item.length);
-                    self.selection = Selection::Music(m.id);
+                    self.selection = Selection::music(m.id);
+                    self.sel_anchor = Some(m.id);
                     self.project.music.push(m);
                 }
             }
@@ -237,22 +236,62 @@ impl SlideshowApp {
         if self.project.duration() > 0.0 {
             t.duration = t.duration.min(self.project.duration());
         }
-        self.selection = Selection::Text(t.id);
+        self.selection = Selection::text(t.id);
+        self.sel_anchor = Some(t.id);
         self.project.texts.push(t);
         timing::clamp_texts(&mut self.project);
     }
 
     pub fn delete_selection(&mut self) {
-        match self.selection {
-            Selection::Clip(id) => {
-                self.project.clips.retain(|c| c.id != id);
+        match &self.selection {
+            Selection::Clip(ids) => {
+                self.project.clips.retain(|c| !ids.contains(&c.id));
                 timing::auto_fit(&mut self.project);
             }
-            Selection::Text(id) => self.project.texts.retain(|t| t.id != id),
-            Selection::Music(id) => self.project.music.retain(|m| m.id != id),
+            Selection::Text(ids) => self.project.texts.retain(|t| !ids.contains(&t.id)),
+            Selection::Music(ids) => self.project.music.retain(|m| !ids.contains(&m.id)),
             Selection::None => {}
         }
         self.selection = Selection::None;
+    }
+
+    /// Every item id on a track, left to right.
+    pub fn track_order(&self, track: Track) -> Vec<u64> {
+        let by_start = |mut v: Vec<(f64, u64)>| {
+            v.sort_by(|a, b| a.0.total_cmp(&b.0));
+            v.into_iter().map(|x| x.1).collect()
+        };
+        match track {
+            Track::Clip => self.project.clips.iter().map(|c| c.id).collect(),
+            Track::Text => by_start(self.project.texts.iter().map(|t| (t.start, t.id)).collect()),
+            Track::Music => by_start(self.project.music.iter().map(|m| (m.start, m.id)).collect()),
+        }
+    }
+
+    /// A click on a timeline item, honouring Ctrl (toggle) and Shift (range).
+    pub fn click_select(&mut self, track: Track, id: u64, mods: egui::Modifiers) {
+        let order = self.track_order(track);
+        self.selection.click(&mut self.sel_anchor, track, id, &order, mods.command, mods.shift);
+    }
+
+    /// Start of a drag on a timeline item: keep a multi-selection that already
+    /// holds it (so the group moves together), otherwise select it.
+    pub fn select_for_drag(&mut self, track: Track, id: u64, mods: egui::Modifiers) {
+        if !self.selection.has(track, id) {
+            if mods.command || mods.shift {
+                self.click_select(track, id, mods);
+            } else {
+                self.selection = Selection::of(track, vec![id]);
+                self.sel_anchor = Some(id);
+            }
+        }
+    }
+
+    /// Forget selected items that were deleted (e.g. by undo).
+    pub fn prune_selection(&mut self) {
+        let mut sel = std::mem::take(&mut self.selection);
+        sel.retain_existing(|t| self.track_order(t));
+        self.selection = sel;
     }
 
     pub fn set_playing(&mut self, play: bool) {
@@ -777,14 +816,20 @@ impl SlideshowApp {
                     .filter(|(_, d)| *d < 0.2)
                     .min_by(|a, b| a.1.total_cmp(&b.1));
                 if let Some((id, _)) = hit {
-                    self.selection = Selection::Text(id);
+                    let mods = ui.input(|i| i.modifiers);
+                    if resp.clicked() {
+                        self.click_select(Track::Text, id, mods);
+                    } else {
+                        self.select_for_drag(Track::Text, id, mods);
+                    }
                 }
             }
         }
-        if let Selection::Text(id) = self.selection {
+        if let Selection::Text(ids) = &self.selection {
             let fh_px = frame_rect.height();
             let now = self.playhead;
-            if let Some(t) = self.project.texts.iter_mut().find(|t| t.id == id && now >= t.start && now < t.end()) {
+            // Every selected title on screen moves together.
+            for t in self.project.texts.iter_mut().filter(|t| ids.contains(&t.id) && now >= t.start && now < t.end()) {
                 if resp.dragged() {
                     let d = resp.drag_delta() / frame_rect.size();
                     t.pos[0] = (t.pos[0] + d.x).clamp(0.0, 1.0);
