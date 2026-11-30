@@ -417,7 +417,14 @@ impl Project {
     }
 
     pub fn from_json(s: &str) -> serde_json::Result<Self> {
-        let p: Project = serde_json::from_str(s)?;
+        let mut p: Project = serde_json::from_str(s)?;
+        // Projects saved before short-name expansion may hold 8.3 paths.
+        for c in &mut p.clips {
+            c.path = crate::media::long_path(&c.path);
+        }
+        for m in &mut p.music {
+            m.path = crate::media::long_path(&m.path);
+        }
         let max = p
             .clips
             .iter()

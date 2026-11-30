@@ -2,6 +2,7 @@
 
 mod app;
 mod audio;
+mod bin_select;
 mod export_ui;
 mod inspector;
 mod theme;

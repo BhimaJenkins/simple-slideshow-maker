@@ -153,23 +153,23 @@ impl SlideshowApp {
         if let Some(payload) = egui::DragAndDrop::payload::<BinPayload>(ui.ctx()) {
             if let Some(pos) = ui.ctx().pointer_latest_pos() {
                 let geom = Geometry { media: media_r, music: music_r, origin_x: ox, zoom };
-                let kind = media::kind_of(&payload.0);
+                let kinds: Vec<Option<MediaKind>> = payload.0.iter().map(|p| media::kind_of(p)).collect();
+                let has_visual = kinds.iter().any(|k| matches!(k, Some(MediaKind::Image | MediaKind::Video)));
+                let has_audio = kinds.contains(&Some(MediaKind::Audio));
                 // Show where it will land.
-                if media_r.contains(pos) && kind != Some(MediaKind::Audio) {
+                if media_r.contains(pos) && has_visual {
                     let idx = media_index_at(self, t_of(pos.x));
                     let x = x_of(self.project.clip_starts().get(idx).copied().unwrap_or(dur));
                     painter.line_segment([pos2(x, media_r.min.y), pos2(x, media_r.max.y)], Stroke::new(3.0, theme::ACCENT));
-                } else if music_r.contains(pos) && kind == Some(MediaKind::Audio) {
+                } else if music_r.contains(pos) && has_audio {
                     painter.rect_stroke(music_r, 5, Stroke::new(2.0, theme::ACCENT), egui::StrokeKind::Inside);
                 }
                 if ui.input(|i| i.pointer.any_released()) && area.contains(pos) {
                     egui::DragAndDrop::clear_payload(ui.ctx());
-                    let target = match (target_for(self, geom, pos), kind) {
-                        (DropTarget::MusicAt(_), Some(k)) if k != MediaKind::Audio => DropTarget::End,
-                        (DropTarget::MediaIndex(_), Some(MediaKind::Audio)) => DropTarget::End,
-                        (t, _) => t,
-                    };
-                    self.import(vec![payload.0.clone()], true, target);
+                    // Pictures and video land at the drop point on the media track (or the
+                    // end); music lands at the drop point on the music track (or the end).
+                    // `import` keeps the dragged order and sends each file to its own track.
+                    self.import(payload.0.clone(), true, target_for(self, geom, pos));
                 }
             }
         }

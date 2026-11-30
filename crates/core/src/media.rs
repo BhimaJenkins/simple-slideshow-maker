@@ -268,3 +268,59 @@ pub fn thumbnail(path: &Path, kind: MediaKind, side: u32) -> Option<RgbaImage> {
         MediaKind::Audio => None,
     }
 }
+
+/// Turn a path into its full, long form. On Windows, files dragged in from some
+/// places (Box Drive, for example) arrive with old-style 8.3 short names such as
+/// `TRIVIA~2.PNG`; this expands them back to the real names. Elsewhere, or if
+/// the lookup fails, the path is returned unchanged.
+pub fn long_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(p) = windows_long_path(path) {
+            return p;
+        }
+    }
+    path.to_path_buf()
+}
+
+#[cfg(windows)]
+fn windows_long_path(path: &Path) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
+
+    // Only short names contain '~'; skip the system call otherwise.
+    if !path.as_os_str().to_string_lossy().contains('~') {
+        return None;
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut buf = vec![0u16; 1024];
+    loop {
+        // SAFETY: `wide` is NUL-terminated and `buf` is valid for `buf.len()` u16s.
+        let n = unsafe { GetLongPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if n == 0 {
+            return None;
+        }
+        if n < buf.len() {
+            return Some(PathBuf::from(OsString::from_wide(&buf[..n])));
+        }
+        buf.resize(n + 1, 0);
+    }
+}
+
+#[cfg(test)]
+mod long_path_tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_paths_are_unchanged() {
+        let p = Path::new("/tmp/Beach sunset 2024.jpg");
+        assert_eq!(long_path(p), p);
+    }
+
+    #[test]
+    fn missing_short_name_falls_back() {
+        let p = Path::new("Z:/does/not/exist/TRIVIA~2.PNG");
+        assert_eq!(long_path(p), p);
+    }
+}
