@@ -3,6 +3,7 @@
 mod app;
 mod audio;
 mod bin_select;
+mod selection;
 mod export_ui;
 mod inspector;
 mod theme;
