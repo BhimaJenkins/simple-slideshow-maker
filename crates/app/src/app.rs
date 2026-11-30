@@ -160,6 +160,8 @@ impl SlideshowApp {
             _ => self.project.clips.len(),
         };
         for path in paths {
+            // Show real file names, not Windows 8.3 short names like TRIVIA~2.PNG.
+            let path = media::long_path(&path);
             let Some(kind) = media::kind_of(&path) else {
                 skipped.push(path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
                 continue;
