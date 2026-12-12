@@ -255,6 +255,21 @@ impl SlideshowApp {
         self.selection = Selection::None;
     }
 
+    /// Randomly reorder the pictures in the selected clips, leaving each
+    /// slot's transition, motion and length where they are.
+    pub fn shuffle_selected_clips(&mut self) {
+        let Selection::Clip(ids) = &self.selection else { return };
+        let ids = ids.clone();
+        use std::hash::{BuildHasher, Hasher};
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+        if self.project.shuffle_clip_media(&ids, h.finish()) {
+            timing::auto_fit(&mut self.project);
+            let n = ids.len();
+            self.toast(format!("Shuffled {n} slides (Ctrl+Z to undo)"));
+        }
+    }
+
     /// Every item id on a track, left to right.
     pub fn track_order(&self, track: Track) -> Vec<u64> {
         let by_start = |mut v: Vec<(f64, u64)>| {

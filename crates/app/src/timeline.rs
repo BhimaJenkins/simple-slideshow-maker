@@ -194,6 +194,7 @@ impl SlideshowApp {
         let starts = self.project.clip_starts();
         let mut reorder: Option<usize> = None;
         let mut resized = false;
+        let mut shuffle = false;
         let mods = ui.input(|i| i.modifiers);
         // While any selected clip is being dragged, all selected clips follow the pointer.
         let group_dx = self
@@ -217,6 +218,26 @@ impl SlideshowApp {
             } else if body.drag_started() {
                 self.select_for_drag(Track::Clip, id, mods);
             }
+            // Right-click on a clip outside the selection selects just that clip.
+            if body.secondary_clicked() && !self.selection.has_clip(id) {
+                self.selection = Selection::clip(id);
+                self.sel_anchor = Some(id);
+            }
+            body.context_menu(|ui| {
+                let n = self.selection.ids().len();
+                let what = if n == 1 { "1 slide".to_string() } else { format!("{n} slides") };
+                ui.label(RichText::new(what).size(11.0).color(theme::TEXT_DIM));
+                let btn = ui.add_enabled(n >= 2, egui::Button::new("Shuffle slides"));
+                let btn = if n >= 2 {
+                    btn.on_hover_text("Put the selected pictures in a random order. Transitions and motion stay where they are. Ctrl+Z undoes this.")
+                } else {
+                    btn.on_disabled_hover_text("Select 2 or more slides first (Ctrl+click or Shift+click).")
+                };
+                if btn.clicked() {
+                    shuffle = true;
+                    ui.close();
+                }
+            });
             let selected = self.selection.has_clip(id);
             let mut draw_r = r;
             if let (true, Some(dx)) = (selected, group_dx) {
@@ -315,6 +336,9 @@ impl SlideshowApp {
             // Move every selected clip (or just the dragged one) as a block, keeping their order.
             let picked: Vec<usize> = self.project.clips.iter().enumerate().filter(|(_, c)| self.selection.has_clip(c.id)).map(|(k, _)| k).collect();
             move_block(&mut self.project.clips, &picked, to);
+        }
+        if shuffle {
+            self.shuffle_selected_clips();
         }
         if resized || reorder.is_some() {
             timing::auto_fit(&mut self.project);
