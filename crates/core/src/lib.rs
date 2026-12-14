@@ -2,6 +2,7 @@
 //! frame renderer and the exporters. No UI code lives here, so it can be
 //! reused by the desktop and mobile front ends (and tested headlessly).
 
+pub mod contact_sheet;
 pub mod export;
 pub mod media;
 pub mod model;
