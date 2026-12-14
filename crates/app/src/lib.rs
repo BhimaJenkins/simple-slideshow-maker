@@ -3,6 +3,8 @@
 mod app;
 mod audio;
 mod bin_select;
+mod contact_sheet_ui;
+mod selection;
 mod export_ui;
 mod inspector;
 mod theme;

@@ -385,6 +385,64 @@ impl Default for Project {
 }
 
 impl Project {
+    /// Shuffle which picture or video sits in each of the given clips, at random.
+    ///
+    /// Only the media moves: every slot keeps its id, length, motion and
+    /// transition, so the animations stay where they were on the timeline. A
+    /// video that lands in a slot longer than the video gets that slot
+    /// shortened to fit. Returns true if anything changed. `seed` picks the
+    /// random order (any value; use something different each time).
+    pub fn shuffle_clip_media(&mut self, ids: &[u64], seed: u64) -> bool {
+        let slots: Vec<usize> = (0..self.clips.len()).filter(|&i| ids.contains(&self.clips[i].id)).collect();
+        let n = slots.len();
+        if n < 2 {
+            return false;
+        }
+        // Fisher-Yates with a small xorshift generator; try again if the
+        // result is the same order (for two clips that means a swap).
+        let mut state = seed | 1;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut order: Vec<usize> = (0..n).collect();
+        for _ in 0..16 {
+            for i in (1..n).rev() {
+                let j = (next() % (i as u64 + 1)) as usize;
+                order.swap(i, j);
+            }
+            if order.iter().enumerate().any(|(i, &o)| i != o) {
+                break;
+            }
+        }
+        if order.iter().enumerate().all(|(i, &o)| i == o) {
+            order.rotate_left(1);
+        }
+        let media: Vec<(PathBuf, MediaKind, f64, Option<f64>, Fit)> = slots
+            .iter()
+            .map(|&i| {
+                let c = &self.clips[i];
+                (c.path.clone(), c.kind, c.source_in, c.source_length, c.fit)
+            })
+            .collect();
+        let before: Vec<PathBuf> = slots.iter().map(|&i| self.clips[i].path.clone()).collect();
+        for (k, &i) in slots.iter().enumerate() {
+            let (path, kind, source_in, source_length, fit) = media[order[k]].clone();
+            let c = &mut self.clips[i];
+            c.path = path;
+            c.kind = kind;
+            c.source_in = source_in;
+            c.source_length = source_length;
+            c.fit = fit;
+            if let (MediaKind::Video, Some(l)) = (c.kind, c.source_length) {
+                c.duration = c.duration.min((l - c.source_in).max(0.3));
+            }
+        }
+        slots.iter().zip(&before).any(|(&i, p)| self.clips[i].path != *p)
+    }
+
     /// Length of the slideshow in seconds (the main track decides; text and music past the end are cut).
     pub fn duration(&self) -> f64 {
         let main: f64 = self.clips.iter().map(|c| c.duration).sum();
@@ -435,5 +493,74 @@ impl Project {
             .unwrap_or(0);
         bump_ids_past(max);
         Ok(p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn clip(name: &str, kind: MediaKind, dur: f64) -> Clip {
+        Clip::new(PathBuf::from(name), kind, dur)
+    }
+
+    #[test]
+    fn shuffle_moves_media_but_keeps_slot_settings() {
+        let mut p = Project::default();
+        for (k, name) in ["a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg"].iter().enumerate() {
+            let mut c = clip(name, MediaKind::Image, 2.0 + k as f64);
+            c.transition_in.kind = TransitionKind::ALL[k];
+            c.motion.kind = MotionKind::ALL[k];
+            p.clips.push(c);
+        }
+        let before = p.clips.clone();
+        // Shuffle only b, c, d.
+        let ids: Vec<u64> = p.clips[1..4].iter().map(|c| c.id).collect();
+        for seed in 0..50u64 {
+            let mut q = p.clone();
+            assert!(q.shuffle_clip_media(&ids, seed * 7919 + 3));
+            // Unselected clips untouched.
+            assert_eq!(q.clips[0], before[0]);
+            assert_eq!(q.clips[4], before[4]);
+            // Same set of pictures among the selected slots.
+            let mut got: Vec<_> = q.clips[1..4].iter().map(|c| c.name()).collect();
+            got.sort();
+            assert_eq!(got, vec!["b.jpg", "c.jpg", "d.jpg"]);
+            // Order changed.
+            assert!(q.clips[1..4].iter().zip(&before[1..4]).any(|(a, b)| a.path != b.path));
+            // Slot settings stay put.
+            for i in 0..5 {
+                assert_eq!(q.clips[i].id, before[i].id);
+                assert_eq!(q.clips[i].duration, before[i].duration);
+                assert_eq!(q.clips[i].transition_in, before[i].transition_in);
+                assert_eq!(q.clips[i].motion, before[i].motion);
+            }
+        }
+    }
+
+    #[test]
+    fn shuffle_needs_two_clips() {
+        let mut p = Project::default();
+        p.clips.push(clip("a.jpg", MediaKind::Image, 3.0));
+        p.clips.push(clip("b.jpg", MediaKind::Image, 3.0));
+        let id = p.clips[0].id;
+        assert!(!p.shuffle_clip_media(&[id], 1));
+        let ids: Vec<u64> = p.clips.iter().map(|c| c.id).collect();
+        assert!(p.shuffle_clip_media(&ids, 1));
+        assert_eq!(p.clips[0].name(), "b.jpg");
+    }
+
+    #[test]
+    fn shuffled_video_fits_its_slot() {
+        let mut p = Project::default();
+        p.clips.push(clip("long.jpg", MediaKind::Image, 8.0));
+        let mut v = clip("short.mp4", MediaKind::Video, 2.0);
+        v.source_length = Some(2.0);
+        p.clips.push(v);
+        let ids: Vec<u64> = p.clips.iter().map(|c| c.id).collect();
+        assert!(p.shuffle_clip_media(&ids, 42));
+        assert_eq!(p.clips[0].name(), "short.mp4");
+        assert_eq!(p.clips[0].duration, 2.0);
+        assert_eq!(p.clips[1].duration, 2.0);
     }
 }
