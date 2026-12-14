@@ -266,8 +266,9 @@ impl SlideshowApp {
         let p = &mut self.project;
 
         theme::section(ui, "Format");
-        const PRESETS: [(&str, u32, u32); 6] = [
+        const PRESETS: [(&str, u32, u32); 7] = [
             ("Widescreen 1080p (16:9)", 1920, 1080),
+            ("Widescreen 1440p (16:9)", 2560, 1440),
             ("Widescreen 720p (16:9)", 1280, 720),
             ("4K (16:9)", 3840, 2160),
             ("Square (1:1)", 1080, 1080),
