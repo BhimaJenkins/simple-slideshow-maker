@@ -57,7 +57,7 @@ jobs:
           echo "Bundling $zip"
           mkdir -p ffbundle && cd ffbundle
           curl -fsSL -o ff.zip "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/$zip"
-          unzip -q ff.zip
+          7z x -y ff.zip >/dev/null
           dir="${zip%.zip}"
           "$dir/bin/ffmpeg.exe" -hide_banner -version | sed -n 1p
           "$dir/bin/ffmpeg.exe" -hide_banner -encoders | grep libx264 >/dev/null
