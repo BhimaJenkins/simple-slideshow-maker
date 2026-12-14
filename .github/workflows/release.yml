@@ -80,9 +80,9 @@ jobs:
             cat LICENSE.txt
           } > FFmpeg-License-and-Source.txt
           mkdir -p ../dist && cp FFmpeg-License-and-Source.txt ../dist/
-          # In a GitHub Actions bash step, setting variables for later steps:
-          echo "SSM_EMBED_FFMPEG=$PWD/ffmpeg.exe.zst" >> "$GITHUB_ENV"
-          echo "SSM_EMBED_FFMPEG_LICENSE=$PWD/LICENSE.txt" >> "$GITHUB_ENV"
+          # Windows-style paths, since later steps (and build.rs) are not in bash.
+          echo "SSM_EMBED_FFMPEG=$(cygpath -w "$PWD/ffmpeg.exe.zst")" >> "$GITHUB_ENV"
+          echo "SSM_EMBED_FFMPEG_LICENSE=$(cygpath -w "$PWD/LICENSE.txt")" >> "$GITHUB_ENV"
           echo "FFMPEG_DIR=$PWD/$dir/bin" >> "$GITHUB_ENV"
       - run: cargo build --release -p simple-slideshow-maker
       - name: Check the bundled FFmpeg exports MP4 (Windows)
