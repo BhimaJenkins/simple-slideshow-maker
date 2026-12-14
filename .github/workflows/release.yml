@@ -1,0 +1,98 @@
+name: Release
+
+# Every push to main publishes a new release on the Releases page, so the
+# "latest" download links below always point at the newest build:
+#   https://github.com/BhimaJenkins/simple-slideshow-maker/releases/latest/download/SimpleSlideshowMaker-Windows.exe
+#   https://github.com/BhimaJenkins/simple-slideshow-maker/releases/latest/download/SimpleSlideshowMaker-macOS.zip
+#   https://github.com/BhimaJenkins/simple-slideshow-maker/releases/latest/download/SimpleSlideshowMaker-Linux.tar.gz
+# It can also be started by hand from the Actions tab ("Run workflow").
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: windows-latest
+            asset: SimpleSlideshowMaker-Windows.exe
+          - os: macos-latest
+            asset: SimpleSlideshowMaker-macOS.zip
+          - os: ubuntu-latest
+            asset: SimpleSlideshowMaker-Linux.tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Linux packages
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxkbcommon-dev
+      - run: cargo build --release -p simple-slideshow-maker
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          mkdir dist
+          cp target/release/simple-slideshow-maker.exe "dist/${{ matrix.asset }}"
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          mkdir dist
+          cd target/release
+          zip -9 "../../dist/${{ matrix.asset }}" simple-slideshow-maker
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir dist
+          tar -czf "dist/${{ matrix.asset }}" -C target/release simple-slideshow-maker
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          tag="v${version}-build${GITHUB_RUN_NUMBER}"
+          base="https://github.com/${GITHUB_REPOSITORY}/releases/latest/download"
+          cat > notes.md <<NOTES
+          Newest build of Simple Slideshow Maker (from commit ${GITHUB_SHA::7}).
+
+          **Download**
+          - Windows: [SimpleSlideshowMaker-Windows.exe](${base}/SimpleSlideshowMaker-Windows.exe) (just download and double-click)
+          - Mac: [SimpleSlideshowMaker-macOS.zip](${base}/SimpleSlideshowMaker-macOS.zip) (Apple Silicon)
+          - Linux: [SimpleSlideshowMaker-Linux.tar.gz](${base}/SimpleSlideshowMaker-Linux.tar.gz)
+
+          Exporting MP4 needs FFmpeg installed (on Windows: \`winget install ffmpeg\`). GIF export works without it.
+          NOTES
+          gh release create "$tag" dist/* \
+            --target "$GITHUB_SHA" \
+            --title "Simple Slideshow Maker ${version} (build ${GITHUB_RUN_NUMBER})" \
+            --notes-file notes.md \
+            --latest

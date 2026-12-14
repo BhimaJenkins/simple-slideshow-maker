@@ -33,6 +33,17 @@ media bin on the left, preview in the middle, settings on the right and a three-
 | Video    | MP4, MOV, M4V, MKV, WebM, AVI, WMV, MPEG, 3GP, FLV, MTS/M2TS, OGV (via FFmpeg) |
 | Music    | MP3, WAV, FLAC, OGG, Opus, M4A/AAC, AIFF, WMA |
 
+## Download
+
+The newest build is always on the [Releases page](https://github.com/BhimaJenkins/simple-slideshow-maker/releases/latest).
+These links never change and always get the newest version:
+
+- Windows: [SimpleSlideshowMaker-Windows.exe](https://github.com/BhimaJenkins/simple-slideshow-maker/releases/latest/download/SimpleSlideshowMaker-Windows.exe)
+- Mac (Apple Silicon): [SimpleSlideshowMaker-macOS.zip](https://github.com/BhimaJenkins/simple-slideshow-maker/releases/latest/download/SimpleSlideshowMaker-macOS.zip)
+- Linux: [SimpleSlideshowMaker-Linux.tar.gz](https://github.com/BhimaJenkins/simple-slideshow-maker/releases/latest/download/SimpleSlideshowMaker-Linux.tar.gz)
+
+A new release is published automatically every time a change lands on `main`.
+
 ## Running it
 
 You need [Rust](https://rustup.rs) (stable). For video clips and MP4 export, install
