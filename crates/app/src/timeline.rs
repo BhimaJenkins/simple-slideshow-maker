@@ -1,6 +1,7 @@
 //! The timeline: media, text and music tracks with a ruler and playhead.
 
-use crate::app::{fmt_time, paint_cover, BinPayload, DropTarget, Selection, SlideshowApp};
+use crate::app::{fmt_time, paint_cover, BinPayload, DropTarget, Selection, SlideshowApp, Track};
+use crate::selection::move_block;
 use crate::theme;
 use egui::{pos2, vec2, Color32, FontId, Id, Rect, RichText, Sense, Stroke};
 use slideshow_core::{media, timing, MediaKind, TransitionKind};
@@ -139,7 +140,9 @@ impl SlideshowApp {
         if bg.clicked() || bg.dragged() {
             if let Some(pos) = bg.interact_pointer_pos() {
                 self.seek(t_of(pos.x));
-                if bg.clicked() && !ruler.contains(pos) {
+                let mods = ui.input(|i| i.modifiers);
+                // Clicking empty track space clears the selection (unless Ctrl/Shift is held).
+                if bg.clicked() && !ruler.contains(pos) && !mods.command && !mods.shift {
                     self.selection = Selection::None;
                 }
             }
@@ -189,8 +192,16 @@ impl SlideshowApp {
     fn media_track(&mut self, ui: &mut egui::Ui, painter: &egui::Painter, track: Rect, ox: f32) {
         let zoom = self.zoom;
         let starts = self.project.clip_starts();
-        let mut reorder: Option<(usize, usize)> = None;
+        let mut reorder: Option<usize> = None;
         let mut resized = false;
+        let mods = ui.input(|i| i.modifiers);
+        // While any selected clip is being dragged, all selected clips follow the pointer.
+        let group_dx = self
+            .selection
+            .ids()
+            .iter()
+            .any(|&id| self.selection.has_clip(id) && ui.ctx().is_being_dragged(Id::unique(("clip", id))))
+            .then(|| ui.input(|i| i.pointer.latest_pos().zip(i.pointer.press_origin()).map_or(0.0, |(a, b)| a.x - b.x)));
 
         for i in 0..self.project.clips.len() {
             let (id, dur, kind, start) = {
@@ -201,14 +212,17 @@ impl SlideshowApp {
             let body = ui.interact(r.shrink2(vec2(EDGE / 2.0, 0.0)), Id::unique(("clip", id)), Sense::click_and_drag());
             let edge_r = Rect::from_min_max(pos2(r.max.x - EDGE, r.min.y), pos2(r.max.x + 2.0, r.max.y));
             let edge = ui.interact(edge_r, Id::unique(("clip-edge", id)), Sense::drag());
-            let selected = self.selection == Selection::Clip(id);
-
-            if body.clicked() || body.drag_started() {
-                self.selection = Selection::Clip(id);
+            if body.clicked() {
+                self.click_select(Track::Clip, id, mods);
+            } else if body.drag_started() {
+                self.select_for_drag(Track::Clip, id, mods);
             }
+            let selected = self.selection.has_clip(id);
             let mut draw_r = r;
+            if let (true, Some(dx)) = (selected, group_dx) {
+                draw_r = r.translate(vec2(dx, 0.0));
+            }
             if body.dragged() {
-                draw_r = r.translate(vec2(body.total_drag_delta().map_or(0.0, |d| d.x), 0.0));
                 if let Some(pos) = ui.ctx().pointer_latest_pos() {
                     let to = media_index_at(self, ((pos.x - ox) / zoom) as f64);
                     let x = ox + self.project.clip_starts().get(to).copied().unwrap_or(self.project.duration()) as f32 * zoom;
@@ -218,7 +232,7 @@ impl SlideshowApp {
             if body.drag_stopped() {
                 if let Some(pos) = ui.ctx().pointer_latest_pos() {
                     let to = media_index_at(self, ((pos.x - ox) / zoom) as f64);
-                    reorder = Some((i, to));
+                    reorder = Some(to);
                 }
             }
             if edge.hovered() || edge.dragged() {
@@ -292,19 +306,15 @@ impl SlideshowApp {
             painter.rect_stroke(r, 7, Stroke::new(1.0, Color32::from_black_alpha(160)), egui::StrokeKind::Inside);
             let resp = ui.interact(r, Id::unique(("transition", self.project.clips[i].id)), Sense::click());
             if resp.clicked() {
-                self.selection = Selection::Clip(self.project.clips[i].id);
+                self.click_select(Track::Clip, self.project.clips[i].id, mods);
             }
             resp.on_hover_text(format!("{} · {:.1}s (click to edit)", tr.kind.label(), tr.duration));
         }
 
-        if let Some((from, mut to)) = reorder {
-            if to > from {
-                to -= 1;
-            }
-            if to != from {
-                let c = self.project.clips.remove(from);
-                self.project.clips.insert(to.min(self.project.clips.len()), c);
-            }
+        if let Some(to) = reorder {
+            // Move every selected clip (or just the dragged one) as a block, keeping their order.
+            let picked: Vec<usize> = self.project.clips.iter().enumerate().filter(|(_, c)| self.selection.has_clip(c.id)).map(|(k, _)| k).collect();
+            move_block(&mut self.project.clips, &picked, to);
         }
         if resized || reorder.is_some() {
             timing::auto_fit(&mut self.project);
@@ -314,19 +324,29 @@ impl SlideshowApp {
     fn text_track(&mut self, ui: &mut egui::Ui, painter: &egui::Painter, track: Rect, ox: f32) {
         let zoom = self.zoom;
         let total = self.project.duration();
+        let mods = ui.input(|i| i.modifiers);
         for i in 0..self.project.texts.len() {
             let t = &self.project.texts[i];
             let id = t.id;
             let r = Rect::from_min_size(pos2(ox + t.start as f32 * zoom, track.min.y + 3.0), vec2((t.duration as f32 * zoom).max(6.0), track.height() - 6.0));
             let body = ui.interact(r.shrink2(vec2(EDGE / 2.0, 0.0)), Id::unique(("text", id)), Sense::click_and_drag());
             let edge = ui.interact(Rect::from_min_max(pos2(r.max.x - EDGE, r.min.y), pos2(r.max.x + 2.0, r.max.y)), Id::unique(("text-edge", id)), Sense::drag());
-            if body.clicked() || body.drag_started() {
-                self.selection = Selection::Text(id);
+            if body.clicked() {
+                self.click_select(Track::Text, id, mods);
+            } else if body.drag_started() {
+                self.select_for_drag(Track::Text, id, mods);
+            }
+            if body.dragged() {
+                // Slide every selected title by the same amount, stopping at either end.
+                let sel = self.selection.clone();
+                let group = self.project.texts.iter().filter(|t| sel.has_text(t.id));
+                let (lo, hi) = group.fold((f64::MAX, f64::MIN), |(lo, hi), t| (lo.min(t.start), hi.max(t.end())));
+                let dt = ((body.drag_delta().x / zoom) as f64).clamp(-lo, (total - hi).max(0.0).max(-lo));
+                for t in self.project.texts.iter_mut().filter(|t| sel.has_text(t.id)) {
+                    t.start = (t.start + dt).max(0.0);
+                }
             }
             let t = &mut self.project.texts[i];
-            if body.dragged() {
-                t.start = (t.start + (body.drag_delta().x / zoom) as f64).clamp(0.0, (total - t.duration).max(0.0));
-            }
             if edge.hovered() || edge.dragged() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             }
@@ -335,7 +355,7 @@ impl SlideshowApp {
                     t.duration = (((pos.x - r.min.x) / zoom) as f64).clamp(0.3, (total - t.start).max(0.3));
                 }
             }
-            let selected = self.selection == Selection::Text(id);
+            let selected = self.selection.has_text(id);
             let r = Rect::from_min_size(pos2(ox + t.start as f32 * zoom, r.min.y), vec2((t.duration as f32 * zoom).max(6.0), r.height()));
             painter.rect_filled(r, 5, if selected { theme::CLIP_TEXT.gamma_multiply(1.25) } else { theme::CLIP_TEXT });
             if selected {
@@ -355,19 +375,28 @@ impl SlideshowApp {
     fn music_track(&mut self, ui: &mut egui::Ui, painter: &egui::Painter, track: Rect, ox: f32) {
         let zoom = self.zoom;
         let mut changed = false;
+        let mods = ui.input(|i| i.modifiers);
         for i in 0..self.project.music.len() {
             let m = &self.project.music[i];
             let id = m.id;
             let r = Rect::from_min_size(pos2(ox + m.start as f32 * zoom, track.min.y + 3.0), vec2((m.duration as f32 * zoom).max(6.0), track.height() - 6.0));
             let body = ui.interact(r.shrink2(vec2(EDGE / 2.0, 0.0)), Id::unique(("music", id)), Sense::click_and_drag());
             let edge = ui.interact(Rect::from_min_max(pos2(r.max.x - EDGE, r.min.y), pos2(r.max.x + 2.0, r.max.y)), Id::unique(("music-edge", id)), Sense::drag());
-            if body.clicked() || body.drag_started() {
-                self.selection = Selection::Music(id);
+            if body.clicked() {
+                self.click_select(Track::Music, id, mods);
+            } else if body.drag_started() {
+                self.select_for_drag(Track::Music, id, mods);
+            }
+            if body.dragged() {
+                // Slide every selected song by the same amount, stopping at the start.
+                let sel = self.selection.clone();
+                let lo = self.project.music.iter().filter(|m| sel.has_music(m.id)).map(|m| m.start).fold(f64::MAX, f64::min);
+                let dt = ((body.drag_delta().x / zoom) as f64).max(-lo);
+                for m in self.project.music.iter_mut().filter(|m| sel.has_music(m.id)) {
+                    m.start = (m.start + dt).max(0.0);
+                }
             }
             let m = &mut self.project.music[i];
-            if body.dragged() {
-                m.start = (m.start + (body.drag_delta().x / zoom) as f64).max(0.0);
-            }
             if edge.hovered() || edge.dragged() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             }
@@ -378,7 +407,7 @@ impl SlideshowApp {
                 }
             }
             changed |= body.drag_stopped();
-            let selected = self.selection == Selection::Music(id);
+            let selected = self.selection.has_music(id);
             let r = Rect::from_min_size(pos2(ox + m.start as f32 * zoom, r.min.y), vec2((m.duration as f32 * zoom).max(6.0), r.height()));
             painter.rect_filled(r, 5, if selected { theme::CLIP_MUSIC.gamma_multiply(1.25) } else { theme::CLIP_MUSIC });
             // A simple decorative waveform so the track reads as audio.

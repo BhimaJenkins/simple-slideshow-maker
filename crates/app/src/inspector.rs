@@ -1,13 +1,14 @@
 //! The right-hand panel: settings for whatever is selected, or the project.
 
-use crate::app::{fmt_time, Selection, SlideshowApp};
+use crate::app::{fmt_time, Selection, SlideshowApp, Track};
 use crate::theme;
 use egui::{RichText, Slider};
 use slideshow_core::*;
 
-fn combo<T: Copy + PartialEq>(ui: &mut egui::Ui, id: &str, value: &mut T, all: &[T], label: fn(T) -> &'static str) -> bool {
+fn combo<T: Copy + PartialEq>(ui: &mut egui::Ui, id: &str, value: &mut T, all: &[T], label: fn(T) -> &'static str, mixed: bool) -> bool {
     let mut changed = false;
-    egui::ComboBox::from_id_salt(id).width(170.0).selected_text(label(*value)).show_ui(ui, |ui| {
+    let shown = if mixed { "Mixed" } else { label(*value) };
+    egui::ComboBox::from_id_salt(id).width(170.0).selected_text(shown).show_ui(ui, |ui| {
         for &v in all {
             changed |= ui.selectable_value(value, v, label(v)).changed();
         }
@@ -22,54 +23,96 @@ fn row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
     });
 }
 
-fn motion_ui(ui: &mut egui::Ui, id: &str, m: &mut Motion) {
+/// True when the selected items don't all share this value.
+fn differs<I, T: PartialEq>(items: &[I], f: impl Fn(&I) -> T) -> bool {
+    items.windows(2).any(|w| f(&w[0]) != f(&w[1]))
+}
+
+/// A small "mixed" note beside a control whose value differs across the selection.
+fn mixed_tag(ui: &mut egui::Ui, mixed: bool) {
+    if mixed {
+        ui.label(RichText::new("mixed").italics().size(11.0).color(theme::TEXT_DIM))
+            .on_hover_text("The selected items have different values here. Changing it gives them all the same value.");
+    }
+}
+
+/// Copy a field from the edited copy to every selected item, but only if the
+/// user changed it this frame. Other fields keep each item's own value.
+macro_rules! sync {
+    ($before:expr, $edit:expr, $targets:expr, $($f:ident).+) => {{
+        let changed = $edit.$($f).+ != $before.$($f).+;
+        if changed {
+            for x in $targets.iter_mut() {
+                x.$($f).+ = $edit.$($f).+.clone();
+            }
+        }
+        changed
+    }};
+}
+
+/// `all` is the motion of every selected clip (empty for project defaults).
+fn motion_ui(ui: &mut egui::Ui, id: &str, m: &mut Motion, all: &[Motion]) {
     row(ui, "Animation", |ui| {
-        combo(ui, &format!("{id}-motion"), &mut m.kind, &MotionKind::ALL, MotionKind::label);
+        combo(ui, &format!("{id}-motion"), &mut m.kind, &MotionKind::ALL, MotionKind::label, differs(all, |x| x.kind));
     });
-    if m.kind != MotionKind::None {
+    if m.kind != MotionKind::None || all.iter().any(|x| x.kind != MotionKind::None) {
         row(ui, "Intensity", |ui| {
             ui.add(Slider::new(&mut m.intensity, 0.0..=1.0).show_value(false));
+            mixed_tag(ui, differs(all, |x| x.intensity));
         });
         row(ui, "Speed", |ui| {
             ui.add(Slider::new(&mut m.speed, 0.25..=3.0).logarithmic(true).suffix("×").fixed_decimals(2));
+            mixed_tag(ui, differs(all, |x| x.speed));
         });
     }
-    if m.kind == MotionKind::KenBurns {
+    if m.kind == MotionKind::KenBurns || all.iter().any(|x| x.kind == MotionKind::KenBurns) {
         row(ui, "Pan", |ui| {
-            combo(ui, &format!("{id}-pan"), &mut m.direction, &PanDirection::ALL, PanDirection::label);
+            combo(ui, &format!("{id}-pan"), &mut m.direction, &PanDirection::ALL, PanDirection::label, differs(all, |x| x.direction));
         });
     }
 }
 
-fn transition_ui(ui: &mut egui::Ui, id: &str, t: &mut Transition) {
+/// `all` is the transition of every selected clip (empty for project defaults).
+fn transition_ui(ui: &mut egui::Ui, id: &str, t: &mut Transition, all: &[Transition]) {
     row(ui, "Type", |ui| {
-        combo(ui, &format!("{id}-tr"), &mut t.kind, &TransitionKind::ALL, TransitionKind::label);
+        combo(ui, &format!("{id}-tr"), &mut t.kind, &TransitionKind::ALL, TransitionKind::label, differs(all, |x| x.kind));
     });
-    if t.kind != TransitionKind::Cut {
+    if t.kind != TransitionKind::Cut || all.iter().any(|x| x.kind != TransitionKind::Cut) {
         row(ui, "Length", |ui| {
             ui.add(Slider::new(&mut t.duration, 0.1..=4.0).suffix(" s").fixed_decimals(1));
+            mixed_tag(ui, differs(all, |x| x.duration));
         });
+    }
+}
+
+fn multi_hint(ui: &mut egui::Ui, n: usize, what: &str) {
+    if n > 1 {
+        ui.label(RichText::new(format!("Changes apply to all {n} {what}. Settings marked “mixed” differ between them until you change them.")).size(11.0).color(theme::TEXT_DIM));
+        ui.add_space(4.0);
     }
 }
 
 impl SlideshowApp {
     pub(crate) fn inspector_ui(&mut self, ui: &mut egui::Ui) {
-        match self.selection {
-            Selection::Clip(id) => self.clip_inspector(ui, id),
-            Selection::Text(id) => self.text_inspector(ui, id),
-            Selection::Music(id) => self.music_inspector(ui, id),
-            Selection::None => self.project_inspector(ui),
+        self.prune_selection();
+        match self.selection.track() {
+            Some(Track::Clip) => self.clip_inspector(ui),
+            Some(Track::Text) => self.text_inspector(ui),
+            Some(Track::Music) => self.music_inspector(ui),
+            None => self.project_inspector(ui),
         }
     }
 
     fn header(&mut self, ui: &mut egui::Ui, title: &str) {
+        let n = self.selection.len();
         ui.horizontal(|ui| {
             ui.label(RichText::new(title).strong().size(15.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("×").on_hover_text("Back to project settings").clicked() {
                     self.selection = Selection::None;
                 }
-                if ui.small_button("🗑").on_hover_text("Remove (Delete)").clicked() {
+                let tip = if n > 1 { format!("Remove these {n} (Delete)") } else { "Remove (Delete)".to_string() };
+                if ui.small_button("🗑").on_hover_text(tip).clicked() {
                     self.delete_selection();
                 }
             });
@@ -77,70 +120,121 @@ impl SlideshowApp {
         ui.separator();
     }
 
-    fn clip_inspector(&mut self, ui: &mut egui::Ui, id: u64) {
-        let Some(idx) = self.project.clips.iter().position(|c| c.id == id) else {
+    /// The item whose values the panel shows: the last one clicked, or the first.
+    fn primary<'a, T>(&self, items: &'a [T], id: impl Fn(&T) -> u64) -> &'a T {
+        self.sel_anchor.and_then(|a| items.iter().find(|x| id(x) == a)).unwrap_or(&items[0])
+    }
+
+    fn clip_inspector(&mut self, ui: &mut egui::Ui) {
+        let ids = self.selection.ids().to_vec();
+        let items: Vec<Clip> = self.project.clips.iter().filter(|c| ids.contains(&c.id)).cloned().collect();
+        if items.is_empty() {
             self.selection = Selection::None;
             return;
-        };
-        let name = self.project.clips[idx].name();
-        self.header(ui, &name);
+        }
+        let before = self.primary(&items, |c| c.id).clone();
+        let n = items.len();
+        let title = if n == 1 { before.name() } else { format!("{n} clips selected") };
+        self.header(ui, &title);
+        multi_hint(ui, n, "clips");
         let limited = self.project.time_limit.is_some();
+        let first_id = self.project.clips.first().map(|c| c.id);
+        let all_video = items.iter().all(|c| c.kind == MediaKind::Video);
+        let motions: Vec<Motion> = items.iter().map(|c| c.motion).collect();
+        let transitions: Vec<Transition> = items.iter().filter(|c| Some(c.id) != first_id).map(|c| c.transition_in).collect();
         let mut refit = false;
         let mut apply_motion = None;
         let mut apply_transition = None;
-        {
-            let c = &mut self.project.clips[idx];
-            theme::section(ui, "Timing");
-            row(ui, "Duration", |ui| {
-                let max = match (c.kind, c.source_length) {
-                    (MediaKind::Video, Some(l)) => (l - c.source_in).max(0.1),
-                    _ => 600.0,
-                };
-                if ui.add(egui::DragValue::new(&mut c.duration).range(0.3..=max).speed(0.05).suffix(" s").max_decimals(2)).changed() && limited {
-                    c.locked_duration = true;
+        let mut e = before.clone();
+
+        theme::section(ui, "Timing");
+        row(ui, "Duration", |ui| {
+            let max = match (e.kind, e.source_length, n) {
+                (MediaKind::Video, Some(l), 1) => (l - e.source_in).max(0.1),
+                _ => 600.0,
+            };
+            if ui.add(egui::DragValue::new(&mut e.duration).range(0.3..=max).speed(0.05).suffix(" s").max_decimals(2)).changed() && limited {
+                e.locked_duration = true;
+                refit = true;
+            }
+            mixed_tag(ui, differs(&items, |c| c.duration));
+        });
+        if limited {
+            row(ui, "", |ui| {
+                if ui.checkbox(&mut e.locked_duration, "Keep this length when fitting").changed() {
                     refit = true;
                 }
+                mixed_tag(ui, differs(&items, |c| c.locked_duration));
             });
-            if limited {
-                row(ui, "", |ui| {
-                    if ui.checkbox(&mut c.locked_duration, "Keep this length when fitting").changed() {
-                        refit = true;
-                    }
-                });
-            }
-            if c.kind == MediaKind::Video {
-                row(ui, "Start at", |ui| {
-                    let max = c.source_length.unwrap_or(3600.0);
-                    ui.add(egui::DragValue::new(&mut c.source_in).range(0.0..=max).speed(0.05).suffix(" s"));
-                });
-                if let Some(l) = c.source_length {
-                    row(ui, "Video length", |ui| {
-                        ui.label(fmt_time(l));
-                    });
-                }
-            }
-            row(ui, "Framing", |ui| {
-                ui.selectable_value(&mut c.fit, Fit::Fill, "Fill frame");
-                ui.selectable_value(&mut c.fit, Fit::Fit, "Show all");
+        }
+        if all_video {
+            row(ui, "Start at", |ui| {
+                let max = e.source_length.unwrap_or(3600.0);
+                ui.add(egui::DragValue::new(&mut e.source_in).range(0.0..=max).speed(0.05).suffix(" s"));
+                mixed_tag(ui, differs(&items, |c| c.source_in));
             });
-
-            theme::section(ui, "Frame animation");
-            motion_ui(ui, &format!("clip{id}"), &mut c.motion);
-            if ui.small_button("Apply to all clips").clicked() {
-                apply_motion = Some(c.motion);
-            }
-
-            if idx > 0 {
-                theme::section(ui, "Transition in");
-                transition_ui(ui, &format!("clip{id}"), &mut c.transition_in);
-                if ui.small_button("Apply to all clips").clicked() {
-                    apply_transition = Some(c.transition_in);
-                }
-            } else {
-                theme::section(ui, "Transition in");
-                ui.label(RichText::new("The first clip uses the project's “Fade in at start” setting.").color(theme::TEXT_DIM).size(11.5));
+            if let (1, Some(l)) = (n, e.source_length) {
+                row(ui, "Video length", |ui| {
+                    ui.label(fmt_time(l));
+                });
             }
         }
+        row(ui, "Framing", |ui| {
+            let mixed = differs(&items, |c| c.fit);
+            // With mixed values neither button looks chosen, so either click applies to all.
+            let mut fit = if mixed { None } else { Some(e.fit) };
+            ui.selectable_value(&mut fit, Some(Fit::Fill), "Fill frame");
+            ui.selectable_value(&mut fit, Some(Fit::Fit), "Show all");
+            if let Some(f) = fit {
+                e.fit = f;
+            }
+            mixed_tag(ui, mixed);
+        });
+
+        theme::section(ui, "Frame animation");
+        motion_ui(ui, &format!("clip{}", before.id), &mut e.motion, &motions);
+        if ui.small_button("Apply to all clips").on_hover_text("Give every picture on the timeline this animation").clicked() {
+            apply_motion = Some(e.motion);
+        }
+
+        theme::section(ui, "Transition in");
+        if !transitions.is_empty() {
+            transition_ui(ui, &format!("clip{}", before.id), &mut e.transition_in, &transitions);
+            if ui.small_button("Apply to all clips").on_hover_text("Give every clip on the timeline this transition").clicked() {
+                apply_transition = Some(e.transition_in);
+            }
+        }
+        if items.iter().any(|c| Some(c.id) == first_id) {
+            let note = if n == 1 {
+                "The first clip uses the project's “Fade in at start” setting."
+            } else {
+                "The first clip on the timeline uses the project's “Fade in at start” setting instead."
+            };
+            ui.label(RichText::new(note).color(theme::TEXT_DIM).size(11.5));
+        }
+
+        // Copy whatever changed onto every selected clip.
+        let mut targets: Vec<&mut Clip> = self.project.clips.iter_mut().filter(|c| ids.contains(&c.id)).collect();
+        let dur = sync!(before, e, targets, duration);
+        sync!(before, e, targets, locked_duration);
+        let src = sync!(before, e, targets, source_in);
+        sync!(before, e, targets, fit);
+        sync!(before, e, targets, motion.kind);
+        sync!(before, e, targets, motion.intensity);
+        sync!(before, e, targets, motion.speed);
+        sync!(before, e, targets, motion.direction);
+        sync!(before, e, targets, transition_in.kind);
+        sync!(before, e, targets, transition_in.duration);
+        if dur || src {
+            // Each video can only be as long as its own footage.
+            for c in targets.iter_mut().filter(|c| c.kind == MediaKind::Video) {
+                if let Some(l) = c.source_length {
+                    c.source_in = c.source_in.clamp(0.0, l);
+                    c.duration = c.duration.min((l - c.source_in).max(0.1));
+                }
+            }
+        }
+
         if let Some(m) = apply_motion {
             for c in self.project.clips.iter_mut().filter(|c| c.kind == MediaKind::Image) {
                 c.motion = m;
@@ -153,111 +247,177 @@ impl SlideshowApp {
             }
             self.project.default_transition = t;
         }
-        if refit {
+        if refit || (dur && limited) {
             timing::auto_fit(&mut self.project);
         }
     }
 
-    fn text_inspector(&mut self, ui: &mut egui::Ui, id: u64) {
-        let Some(idx) = self.project.texts.iter().position(|t| t.id == id) else {
+    fn text_inspector(&mut self, ui: &mut egui::Ui) {
+        let ids = self.selection.ids().to_vec();
+        let items: Vec<TextClip> = self.project.texts.iter().filter(|t| ids.contains(&t.id)).cloned().collect();
+        if items.is_empty() {
             self.selection = Selection::None;
             return;
-        };
-        self.header(ui, "Text");
+        }
+        let before = self.primary(&items, |t| t.id).clone();
+        let n = items.len();
+        self.header(ui, &if n == 1 { "Text".to_string() } else { format!("{n} titles selected") });
+        multi_hint(ui, n, "titles");
         let total = self.project.duration();
         let families = slideshow_core::text::fonts().families();
         let filter = &mut self.font_filter;
-        let t = &mut self.project.texts[idx];
+        let mut e = before.clone();
 
-        ui.add(egui::TextEdit::multiline(&mut t.text).desired_rows(3).desired_width(f32::INFINITY).hint_text("Type your title…"));
-        ui.label(RichText::new("Drag the title in the preview to move it.").size(11.0).color(theme::TEXT_DIM));
+        if n == 1 {
+            ui.add(egui::TextEdit::multiline(&mut e.text).desired_rows(3).desired_width(f32::INFINITY).hint_text("Type your title…"));
+            ui.label(RichText::new("Drag the title in the preview to move it.").size(11.0).color(theme::TEXT_DIM));
+        } else {
+            ui.label(RichText::new("Select one title to change its words. Dragging in the preview moves all selected titles.").size(11.0).color(theme::TEXT_DIM));
+        }
 
         theme::section(ui, "Style");
         row(ui, "Font", |ui| {
-            egui::ComboBox::from_id_salt("font").width(170.0).selected_text(&t.font).height(320.0).show_ui(ui, |ui| {
+            let shown = if differs(&items, |t| t.font.clone()) { "Mixed".to_string() } else { e.font.clone() };
+            egui::ComboBox::from_id_salt("font").width(170.0).selected_text(shown).height(320.0).show_ui(ui, |ui| {
                 ui.add(egui::TextEdit::singleline(filter).hint_text("Search fonts"));
                 let f = filter.to_lowercase();
                 for fam in families.iter().filter(|n| f.is_empty() || n.to_lowercase().contains(&f)).take(400) {
-                    ui.selectable_value(&mut t.font, fam.clone(), fam);
+                    if ui.selectable_label(e.font == *fam, fam).clicked() {
+                        e.font = fam.clone();
+                    }
                 }
             });
         });
         row(ui, "Size", |ui| {
-            ui.add(Slider::new(&mut t.size, 0.02..=0.4).show_value(false));
+            ui.add(Slider::new(&mut e.size, 0.02..=0.4).show_value(false));
+            mixed_tag(ui, differs(&items, |t| t.size));
         });
         row(ui, "Color", |ui| {
-            ui.color_edit_button_srgba_unmultiplied(&mut t.color);
-            ui.checkbox(&mut t.shadow, "Shadow");
+            ui.color_edit_button_srgba_unmultiplied(&mut e.color);
+            mixed_tag(ui, differs(&items, |t| t.color));
+            ui.checkbox(&mut e.shadow, "Shadow");
+            mixed_tag(ui, differs(&items, |t| t.shadow));
         });
         row(ui, "Align", |ui| {
-            ui.selectable_value(&mut t.align, TextAlign::Left, "Left");
-            ui.selectable_value(&mut t.align, TextAlign::Center, "Center");
-            ui.selectable_value(&mut t.align, TextAlign::Right, "Right");
+            let mixed = differs(&items, |t| t.align);
+            let mut a = if mixed { None } else { Some(e.align) };
+            ui.selectable_value(&mut a, Some(TextAlign::Left), "Left");
+            ui.selectable_value(&mut a, Some(TextAlign::Center), "Center");
+            ui.selectable_value(&mut a, Some(TextAlign::Right), "Right");
+            if let Some(a) = a {
+                e.align = a;
+            }
+            mixed_tag(ui, mixed);
         });
         row(ui, "Position", |ui| {
             if ui.small_button("Top").clicked() {
-                t.pos = [0.5, 0.15];
+                e.pos = [0.5, 0.15];
             }
             if ui.small_button("Middle").clicked() {
-                t.pos = [0.5, 0.5];
+                e.pos = [0.5, 0.5];
             }
             if ui.small_button("Bottom").clicked() {
-                t.pos = [0.5, 0.85];
+                e.pos = [0.5, 0.85];
             }
+            mixed_tag(ui, differs(&items, |t| t.pos));
         });
 
         theme::section(ui, "Timing");
         row(ui, "Starts at", |ui| {
-            ui.add(egui::DragValue::new(&mut t.start).range(0.0..=total.max(0.0)).speed(0.05).suffix(" s").max_decimals(2));
+            ui.add(egui::DragValue::new(&mut e.start).range(0.0..=total.max(0.0)).speed(0.05).suffix(" s").max_decimals(2));
+            mixed_tag(ui, differs(&items, |t| t.start));
         });
         row(ui, "Duration", |ui| {
-            ui.add(egui::DragValue::new(&mut t.duration).range(0.3..=total.max(0.3)).speed(0.05).suffix(" s").max_decimals(2));
+            ui.add(egui::DragValue::new(&mut e.duration).range(0.3..=total.max(0.3)).speed(0.05).suffix(" s").max_decimals(2));
+            mixed_tag(ui, differs(&items, |t| t.duration));
         });
 
         theme::section(ui, "Animation");
         row(ui, "In", |ui| {
-            combo(ui, "anim-in", &mut t.anim_in, &TextAnim::ALL, TextAnim::label);
+            combo(ui, "anim-in", &mut e.anim_in, &TextAnim::ALL, TextAnim::label, differs(&items, |t| t.anim_in));
         });
         row(ui, "Out", |ui| {
-            combo(ui, "anim-out", &mut t.anim_out, &TextAnim::ALL, TextAnim::label);
+            combo(ui, "anim-out", &mut e.anim_out, &TextAnim::ALL, TextAnim::label, differs(&items, |t| t.anim_out));
         });
         row(ui, "Speed", |ui| {
-            ui.add(Slider::new(&mut t.anim_duration, 0.1..=3.0).suffix(" s").fixed_decimals(1));
+            ui.add(Slider::new(&mut e.anim_duration, 0.1..=3.0).suffix(" s").fixed_decimals(1));
+            mixed_tag(ui, differs(&items, |t| t.anim_duration));
         });
+
+        let mut targets: Vec<&mut TextClip> = self.project.texts.iter_mut().filter(|t| ids.contains(&t.id)).collect();
+        sync!(before, e, targets, text);
+        sync!(before, e, targets, font);
+        sync!(before, e, targets, size);
+        sync!(before, e, targets, color);
+        sync!(before, e, targets, shadow);
+        sync!(before, e, targets, align);
+        sync!(before, e, targets, pos);
+        sync!(before, e, targets, start);
+        sync!(before, e, targets, duration);
+        sync!(before, e, targets, anim_in);
+        sync!(before, e, targets, anim_out);
+        sync!(before, e, targets, anim_duration);
     }
 
-    fn music_inspector(&mut self, ui: &mut egui::Ui, id: u64) {
-        let Some(idx) = self.project.music.iter().position(|m| m.id == id) else {
+    fn music_inspector(&mut self, ui: &mut egui::Ui) {
+        let ids = self.selection.ids().to_vec();
+        let items: Vec<AudioClip> = self.project.music.iter().filter(|m| ids.contains(&m.id)).cloned().collect();
+        if items.is_empty() {
             self.selection = Selection::None;
             return;
-        };
-        let name = self.project.music[idx].name();
-        self.header(ui, &format!("♫ {name}"));
-        let m = &mut self.project.music[idx];
+        }
+        let before = self.primary(&items, |m| m.id).clone();
+        let n = items.len();
+        self.header(ui, &if n == 1 { format!("♫ {}", before.name()) } else { format!("♫ {n} songs selected") });
+        multi_hint(ui, n, "songs");
+        let mut e = before.clone();
         theme::section(ui, "Timing");
         row(ui, "Starts at", |ui| {
-            ui.add(egui::DragValue::new(&mut m.start).range(0.0..=36000.0).speed(0.05).suffix(" s").max_decimals(2));
+            ui.add(egui::DragValue::new(&mut e.start).range(0.0..=36000.0).speed(0.05).suffix(" s").max_decimals(2));
+            mixed_tag(ui, differs(&items, |m| m.start));
         });
         row(ui, "Duration", |ui| {
-            let max = m.source_length.map(|l| l - m.source_in).unwrap_or(36000.0).max(0.3);
-            ui.add(egui::DragValue::new(&mut m.duration).range(0.3..=max).speed(0.05).suffix(" s").max_decimals(2));
+            let max = if n == 1 { e.source_length.map(|l| l - e.source_in).unwrap_or(36000.0).max(0.3) } else { 36000.0 };
+            ui.add(egui::DragValue::new(&mut e.duration).range(0.3..=max).speed(0.05).suffix(" s").max_decimals(2));
+            mixed_tag(ui, differs(&items, |m| m.duration));
         });
         row(ui, "Song from", |ui| {
-            let max = m.source_length.unwrap_or(36000.0);
-            ui.add(egui::DragValue::new(&mut m.source_in).range(0.0..=max).speed(0.05).suffix(" s"));
+            let max = if n == 1 { e.source_length.unwrap_or(36000.0) } else { 36000.0 };
+            ui.add(egui::DragValue::new(&mut e.source_in).range(0.0..=max).speed(0.05).suffix(" s"));
+            mixed_tag(ui, differs(&items, |m| m.source_in));
         });
         theme::section(ui, "Sound");
         row(ui, "Volume", |ui| {
-            ui.add(Slider::new(&mut m.volume, 0.0..=2.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)));
+            ui.add(Slider::new(&mut e.volume, 0.0..=2.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)));
+            mixed_tag(ui, differs(&items, |m| m.volume));
         });
         row(ui, "Fade in", |ui| {
-            ui.add(Slider::new(&mut m.fade_in, 0.0..=10.0).suffix(" s").fixed_decimals(1));
+            ui.add(Slider::new(&mut e.fade_in, 0.0..=10.0).suffix(" s").fixed_decimals(1));
+            mixed_tag(ui, differs(&items, |m| m.fade_in));
         });
         row(ui, "Fade out", |ui| {
-            ui.add(Slider::new(&mut m.fade_out, 0.0..=10.0).suffix(" s").fixed_decimals(1));
+            ui.add(Slider::new(&mut e.fade_out, 0.0..=10.0).suffix(" s").fixed_decimals(1));
+            mixed_tag(ui, differs(&items, |m| m.fade_out));
         });
         ui.add_space(6.0);
         ui.label(RichText::new("Music plays in MP4 exports. GIFs have no sound.").size(11.0).color(theme::TEXT_DIM));
+
+        let mut targets: Vec<&mut AudioClip> = self.project.music.iter_mut().filter(|m| ids.contains(&m.id)).collect();
+        sync!(before, e, targets, start);
+        let dur = sync!(before, e, targets, duration);
+        let src = sync!(before, e, targets, source_in);
+        sync!(before, e, targets, volume);
+        sync!(before, e, targets, fade_in);
+        sync!(before, e, targets, fade_out);
+        if dur || src {
+            // Each song can only play as long as its own file.
+            for m in targets.iter_mut() {
+                if let Some(l) = m.source_length {
+                    m.source_in = m.source_in.clamp(0.0, l);
+                    m.duration = m.duration.min((l - m.source_in).max(0.3));
+                }
+            }
+        }
     }
 
     fn project_inspector(&mut self, ui: &mut egui::Ui) {
@@ -346,8 +506,8 @@ impl SlideshowApp {
         });
 
         theme::section(ui, "New clips get");
-        motion_ui(ui, "default", &mut p.default_motion);
-        transition_ui(ui, "default", &mut p.default_transition);
+        motion_ui(ui, "default", &mut p.default_motion, &[]);
+        transition_ui(ui, "default", &mut p.default_transition, &[]);
         if ui.small_button("Apply these to all clips").clicked() {
             let (m, t) = (p.default_motion, p.default_transition);
             for c in &mut p.clips {
