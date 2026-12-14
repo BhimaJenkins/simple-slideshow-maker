@@ -2,6 +2,7 @@
 
 use crate::audio::AudioPlayer;
 use crate::bin_select::BinSelection;
+use crate::contact_sheet_ui::ContactSheetUi;
 use crate::export_ui::ExportUi;
 use crate::theme;
 use crate::worker::{FrameRequest, PreviewWorker, ThumbWorker};
@@ -57,6 +58,7 @@ pub struct SlideshowApp {
     /// Timeline zoom in pixels per second.
     pub zoom: f32,
     pub export: ExportUi,
+    pub sheet: ContactSheetUi,
     status: Option<(String, Instant)>,
     undo: Vec<Project>,
     redo: Vec<Project>,
@@ -95,6 +97,7 @@ impl SlideshowApp {
             audio: AudioPlayer::default(),
             zoom: 40.0,
             export: ExportUi::default(),
+            sheet: ContactSheetUi::default(),
             status: None,
             undo: vec![],
             redo: vec![],
@@ -558,6 +561,13 @@ impl SlideshowApp {
                 if theme::primary_button(ui, "Export").clicked() {
                     self.export.open = true;
                 }
+                if ui
+                    .add_enabled(!self.project.clips.is_empty(), egui::Button::new("Contact sheet"))
+                    .on_hover_text("Save or print a page of thumbnails of every slide, in order")
+                    .clicked()
+                {
+                    self.sheet.open = true;
+                }
                 if let Some((msg, at)) = &self.status {
                     if at.elapsed().as_secs_f32() < 5.0 {
                         ui.label(RichText::new(msg).color(theme::TEXT_DIM));
@@ -971,6 +981,7 @@ impl eframe::App for SlideshowApp {
         }
 
         self.export_window(&ctx);
+        self.contact_sheet_window(&ctx);
         self.track_history(&ctx);
     }
 
