@@ -44,12 +44,22 @@ These links never change and always get the newest version:
 
 A new release is published automatically every time a change lands on `main`.
 
+The Windows download has FFmpeg built in, so video clips and MP4 export work with nothing else to
+install (it is unpacked to `%LOCALAPPDATA%\SimpleSlideshowMaker` the first time the app runs). It is
+a GPL v3 build from [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds); its license and
+source links are in `FFmpeg-License-and-Source.txt` on the release. On Mac and Linux, install FFmpeg
+for video clips and MP4 export.
+
 ## Running it
 
 You need [Rust](https://rustup.rs) (stable). For video clips and MP4 export, install
 [FFmpeg](https://ffmpeg.org/download.html) so `ffmpeg` and `ffprobe` are on your PATH, or place them
-next to the app, or point `SSM_FFMPEG` / `SSM_FFPROBE` at them. Pictures, music preview and GIF export
-work without FFmpeg.
+next to the app, or point `SSM_FFMPEG` / `SSM_FFPROBE` at them (`ffprobe` is optional). Pictures, music
+preview and GIF export work without FFmpeg.
+
+To build an app with FFmpeg inside it, set `SSM_EMBED_FFMPEG` to a zstd-compressed `ffmpeg` binary and
+`SSM_EMBED_FFMPEG_LICENSE` to its license text when building (see `crates/core/build.rs` and
+`.github/workflows/release.yml`).
 
 ```sh
 cargo run --release

@@ -43,27 +43,34 @@ pub fn kind_of(path: &Path) -> Option<MediaKind> {
     }
 }
 
-fn find_tool(name: &str, env: &str) -> Option<PathBuf> {
+fn tool_name(name: &str) -> String {
+    if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    }
+}
+
+/// A tool named by its environment variable, or sitting next to the app.
+fn find_local_tool(name: &str, env: &str) -> Option<PathBuf> {
     if let Ok(p) = std::env::var(env) {
         let p = PathBuf::from(p);
         if p.exists() {
             return Some(p);
         }
     }
-    let exe = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
+    let exe = tool_name(name);
     // Next to the app (how installers bundle it).
-    if let Ok(me) = std::env::current_exe() {
-        if let Some(dir) = me.parent() {
-            for cand in [dir.join(&exe), dir.join("ffmpeg").join(&exe), dir.join("../Resources").join(&exe)] {
-                if cand.exists() {
-                    return Some(cand);
-                }
-            }
-        }
-    }
-    // On PATH.
-    let ok = Command::new(&exe)
-        .arg("-version")
+    let me = std::env::current_exe().ok()?;
+    let dir = me.parent()?;
+    [dir.join(&exe), dir.join("ffmpeg").join(&exe), dir.join("../Resources").join(&exe)].into_iter().find(|c| c.exists())
+}
+
+/// A tool on PATH.
+fn find_path_tool(name: &str) -> Option<PathBuf> {
+    let exe = tool_name(name);
+    let ok = quiet(Command::new(&exe).arg("-version"))
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -72,16 +79,47 @@ fn find_tool(name: &str, env: &str) -> Option<PathBuf> {
     ok.then(|| PathBuf::from(exe))
 }
 
-/// Path to `ffmpeg`, if present. Override with `SSM_FFMPEG`.
+/// Path to `ffmpeg`, if present. Override with `SSM_FFMPEG`. Builds that carry their own FFmpeg
+/// (see [`crate::bundled`]) use it before one installed on PATH.
 pub fn ffmpeg() -> Option<&'static Path> {
     static P: OnceLock<Option<PathBuf>> = OnceLock::new();
-    P.get_or_init(|| find_tool("ffmpeg", "SSM_FFMPEG")).as_deref()
+    P.get_or_init(|| find_local_tool("ffmpeg", "SSM_FFMPEG").or_else(crate::bundled::ffmpeg).or_else(|| find_path_tool("ffmpeg")))
+        .as_deref()
 }
 
-/// Path to `ffprobe`, if present. Override with `SSM_FFPROBE`.
+/// Path to `ffprobe`, if present. Override with `SSM_FFPROBE`. Without it, files are probed with
+/// `ffmpeg` instead.
 pub fn ffprobe() -> Option<&'static Path> {
     static P: OnceLock<Option<PathBuf>> = OnceLock::new();
-    P.get_or_init(|| find_tool("ffprobe", "SSM_FFPROBE")).as_deref()
+    P.get_or_init(|| find_local_tool("ffprobe", "SSM_FFPROBE").or_else(|| find_path_tool("ffprobe"))).as_deref()
+}
+
+/// What `ffmpeg -i` prints about a file (on stderr), for when `ffprobe` isn't around.
+fn ffmpeg_info(path: &Path) -> Option<String> {
+    let ff = ffmpeg()?;
+    let out = quiet(Command::new(ff).args(["-hide_banner", "-i"])).arg(path).stdin(Stdio::null()).output().ok()?;
+    Some(String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+/// `Duration: 00:01:02.50, ...` from `ffmpeg -i` output, in seconds.
+fn parse_info_duration(info: &str) -> Option<f64> {
+    let rest = &info[info.find("Duration: ")? + "Duration: ".len()..];
+    let hms = rest.split(',').next()?.trim();
+    let mut secs = 0.0;
+    for part in hms.split(':') {
+        secs = secs * 60.0 + part.parse::<f64>().ok()?;
+    }
+    Some(secs).filter(|d| d.is_finite() && *d > 0.0)
+}
+
+/// Pixel size of the first video stream from `ffmpeg -i` output.
+fn parse_info_video_size(info: &str) -> Option<(u32, u32)> {
+    let line = info.lines().find(|l| l.trim_start().starts_with("Stream #") && l.contains(": Video: "))?;
+    line.split(|c: char| c == ',' || c == ' ').find_map(|tok| {
+        let (w, h) = tok.split_once('x')?;
+        let (w, h) = (w.parse::<u32>().ok()?, h.parse::<u32>().ok()?);
+        (w > 0 && h > 0).then_some((w, h))
+    })
 }
 
 pub(crate) fn quiet(cmd: &mut Command) -> &mut Command {
@@ -95,7 +133,9 @@ pub(crate) fn quiet(cmd: &mut Command) -> &mut Command {
 
 /// Length of an audio or video file in seconds.
 pub fn probe_duration(path: &Path) -> Option<f64> {
-    let probe = ffprobe()?;
+    let Some(probe) = ffprobe() else {
+        return parse_info_duration(&ffmpeg_info(path)?);
+    };
     let out = quiet(Command::new(probe).args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"]))
         .arg(path)
         .stdin(Stdio::null())
@@ -106,7 +146,9 @@ pub fn probe_duration(path: &Path) -> Option<f64> {
 
 /// Pixel size of the first video stream.
 pub fn probe_video_size(path: &Path) -> Option<(u32, u32)> {
-    let probe = ffprobe()?;
+    let Some(probe) = ffprobe() else {
+        return parse_info_video_size(&ffmpeg_info(path)?);
+    };
     let out = quiet(Command::new(probe).args([
         "-v",
         "error",
@@ -322,5 +364,24 @@ mod long_path_tests {
     fn missing_short_name_falls_back() {
         let p = Path::new("Z:/does/not/exist/TRIVIA~2.PNG");
         assert_eq!(long_path(p), p);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const INFO: &str = "Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'clip.mp4':
+  Duration: 00:01:02.50, start: 0.000000, bitrate: 2131 kb/s
+  Stream #0:0[0x1](und): Video: h264 (High) (avc1 / 0x31637661), yuv420p(tv, bt709, progressive), 1920x1080 [SAR 1:1 DAR 16:9], 1998 kb/s, 30 fps
+  Stream #0:1[0x2](und): Audio: aac (LC) (mp4a / 0x6134706D), 48000 Hz, stereo, fltp, 128 kb/s
+At least one output file must be specified";
+
+    #[test]
+    fn reads_ffmpeg_info() {
+        assert_eq!(parse_info_duration(INFO), Some(62.5));
+        assert_eq!(parse_info_video_size(INFO), Some((1920, 1080)));
+        assert_eq!(parse_info_duration("  Duration: N/A, bitrate: N/A"), None);
+        assert_eq!(parse_info_video_size("  Stream #0:0: Audio: mp3, 44100 Hz, stereo"), None);
     }
 }
