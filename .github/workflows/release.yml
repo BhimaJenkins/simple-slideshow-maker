@@ -43,12 +43,71 @@ jobs:
       - name: Linux packages
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxkbcommon-dev
+      - name: Get FFmpeg to bundle (Windows)
+        # The Windows app carries FFmpeg inside it, so MP4 export works with nothing else
+        # installed. It uses the newest release-branch GPL build from BtbN/FFmpeg-Builds.
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          zip=$(gh api repos/BtbN/FFmpeg-Builds/releases/tags/latest --jq '.assets[].name' \
+            | grep -E '^ffmpeg-n[0-9.]+-latest-win64-gpl-[0-9.]+\.zip$' | sort -V | tail -n1)
+          echo "Bundling $zip"
+          mkdir -p ffbundle && cd ffbundle
+          curl -fsSL -o ff.zip "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/$zip"
+          7z x -y ff.zip >/dev/null
+          dir="${zip%.zip}"
+          "$dir/bin/ffmpeg.exe" -hide_banner -version | sed -n 1p
+          "$dir/bin/ffmpeg.exe" -hide_banner -encoders | grep libx264 >/dev/null
+          command -v zstd >/dev/null || choco install zstandard -y --no-progress
+          zstd -19 -T0 -q -f "$dir/bin/ffmpeg.exe" -o ffmpeg.exe.zst
+          cp "$dir/LICENSE.txt" LICENSE.txt
+          ls -la ffmpeg.exe.zst "$dir/bin/ffmpeg.exe"
+          version=$("$dir/bin/ffmpeg.exe" -hide_banner -version | sed -n 1p)
+          {
+            echo "Simple Slideshow Maker for Windows includes FFmpeg, unmodified, so it can export MP4 videos."
+            echo "The app unpacks it to %LOCALAPPDATA%\\SimpleSlideshowMaker the first time it runs, together with this license."
+            echo
+            echo "FFmpeg build: $zip"
+            echo "Version: $version"
+            echo "Built by: https://github.com/BtbN/FFmpeg-Builds (build scripts and list of included libraries)"
+            echo "FFmpeg source code: https://github.com/FFmpeg/FFmpeg and https://ffmpeg.org/download.html"
+            echo
+            echo "FFmpeg is a trademark of Fabrice Bellard. This build is licensed under the GNU GPL version 3:"
+            echo
+            cat LICENSE.txt
+          } > FFmpeg-License-and-Source.txt
+          mkdir -p ../dist && cp FFmpeg-License-and-Source.txt ../dist/
+          # Windows-style paths, since later steps (and build.rs) are not in bash.
+          echo "SSM_EMBED_FFMPEG=$(cygpath -w "$PWD/ffmpeg.exe.zst")" >> "$GITHUB_ENV"
+          echo "SSM_EMBED_FFMPEG_LICENSE=$(cygpath -w "$PWD/LICENSE.txt")" >> "$GITHUB_ENV"
+          echo "FFMPEG_DIR=$PWD/$dir/bin" >> "$GITHUB_ENV"
       - run: cargo build --release -p simple-slideshow-maker
+      - name: Check the bundled FFmpeg exports MP4 (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release -p slideshow-core --example export_demo
+          mkdir -p check && cd check
+          "$FFMPEG_DIR/ffmpeg.exe" -v error -y -f lavfi -i testsrc=size=640x360 -frames:v 1 a.png
+          "$FFMPEG_DIR/ffmpeg.exe" -v error -y -f lavfi -i smptebars=size=640x360 -frames:v 1 b.jpg
+          "$FFMPEG_DIR/ffmpeg.exe" -v error -y -f lavfi -i sine=duration=4 song.mp3
+          rm -rf "$LOCALAPPDATA/SimpleSlideshowMaker"
+          # Only Windows itself on PATH, so the bundled copy is the only FFmpeg there is.
+          PATH="/c/Windows/System32:/c/Windows" ../target/release/examples/export_demo.exe out.mp4 a.png b.jpg song.mp3
+          ls -la "$LOCALAPPDATA"/SimpleSlideshowMaker/ffmpeg-*/
+          info=$("$FFMPEG_DIR/ffmpeg.exe" -hide_banner -i out.mp4 2>&1 || true)
+          echo "$info"
+          grep -q "Video: h264" <<<"$info"
+          grep -q "Audio: aac" <<<"$info"
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          mkdir dist
+          mkdir -p dist
           cp target/release/simple-slideshow-maker.exe "dist/${{ matrix.asset }}"
       - name: Package (macOS)
         if: runner.os == 'macOS'
@@ -64,7 +123,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
-          path: dist/${{ matrix.asset }}
+          path: dist/
 
   publish:
     needs: build
@@ -89,11 +148,14 @@ jobs:
           Newest build of Simple Slideshow Maker (from commit ${GITHUB_SHA::7}).
 
           **Download**
-          - Windows: [SimpleSlideshowMaker-Windows.exe](${base}/SimpleSlideshowMaker-Windows.exe) (just download and double-click)
+          - Windows: [SimpleSlideshowMaker-Windows.exe](${base}/SimpleSlideshowMaker-Windows.exe) (just download and double-click; nothing else to install)
           - Mac: [SimpleSlideshowMaker-macOS.zip](${base}/SimpleSlideshowMaker-macOS.zip) (Apple Silicon)
           - Linux: [SimpleSlideshowMaker-Linux.tar.gz](${base}/SimpleSlideshowMaker-Linux.tar.gz)
 
-          Exporting MP4 needs FFmpeg installed (on Windows: \`winget install ffmpeg\`). GIF export works without it.
+          The Windows app has FFmpeg built in, so MP4 export works right away. On Mac and Linux, MP4 export needs FFmpeg installed (\`brew install ffmpeg\` / your package manager); GIF export works without it.
+          If Windows shows "Windows protected your PC", click **More info** and then **Run anyway**.
+
+          The Windows build includes FFmpeg under the GNU GPL v3; see [FFmpeg-License-and-Source.txt](${base}/FFmpeg-License-and-Source.txt).
           NOTES
           gh release create "$tag" dist/* \
             --target "$GITHUB_SHA" \
